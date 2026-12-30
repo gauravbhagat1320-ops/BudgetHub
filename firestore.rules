@@ -1,0 +1,93 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{uid} {
+      function own() { return request.auth != null && request.auth.uid == uid; }
+      function d() { return request.resource.data; }
+      function fields(f) { return d().keys().hasOnly(f) && d().keys().hasAll(f); }
+      function money(v) { return v is int && v > 0; }
+      function kind() { return d().type in ['income','expense']; }
+      function text(v) { return v is string && v.size() > 0 && v.size() <= 100; }
+      function date(v) { return v is string && v.matches('[0-9]{4}-[0-9]{2}-[0-9]{2}'); }
+      function stamped() { return d().updatedAt == request.time
+        && (resource == null ? d().createdAt == request.time : d().createdAt == resource.data.createdAt); }
+
+      // goal balance and contribution history must change together
+      function goal(g) { return /databases/$(database)/documents/users/$(uid)/savingsGoals/$(g); }
+      function entry(g, c) { return /databases/$(database)/documents/users/$(uid)/savingsGoals/$(g)/contributions/$(c); }
+      function moved(p) { return (existsAfter(p) ? getAfter(p).data.amount : 0) - (exists(p) ? get(p).data.amount : 0); }
+
+      match /profile/main {
+        allow read: if own();
+        allow create, update: if own() && stamped() && d().uid == uid && d().email == request.auth.token.email
+          && d().currency == 'INR' && fields(['uid','displayName','email','photoURL','currency','createdAt','updatedAt']);
+      }
+      match /settings/main {
+        allow read: if own();
+        allow write: if own() && d().currency == 'INR'
+          && d().monthlyBudgetPreference is int && d().openingBalance is int
+          && fields(['currency','monthlyBudgetPreference','openingBalance','themePreference','notificationPreferences']);
+      }
+      match /transactions/{id} {
+        allow read, delete: if own();
+        allow create, update: if own() && stamped() && kind() && money(d().amount) && text(d().title)
+          && text(d().categoryId) && date(d().transactionDate) && d().notes is string
+          && d().paymentMethod in ['Cash','UPI','Debit Card','Credit Card','Bank Transfer','Other']
+          && fields(['title','amount','type','categoryId','paymentMethod','transactionDate','notes','createdAt','updatedAt']);
+      }
+      match /budgets/{id} {
+        allow read, delete: if own();
+        allow create, update: if own() && stamped() && money(d().budgetAmount) && text(d().name)
+          && d().budgetType in ['overall','category'] && d().period in ['monthly','weekly']
+          && date(d().startDate) && date(d().endDate) && d().startDate <= d().endDate
+          && ((d().budgetType == 'overall' && d().categoryId == null) || (d().budgetType == 'category' && text(d().categoryId)))
+          && id == d().period + '_' + d().startDate + '_' + (d().categoryId == null ? 'overall' : d().categoryId)
+          && fields(['name','budgetType','categoryId','budgetAmount','period','startDate','endDate','createdAt','updatedAt']);
+      }
+      match /savingsGoals/{id} {
+        allow read, delete: if own();
+        function balanced() { return resource == null
+          ? d().currentAmount == 0 || d().currentAmount == moved(entry(id, d().lastEntryId))
+          : d().currentAmount == resource.data.currentAmount
+            || d().currentAmount - resource.data.currentAmount == moved(entry(id, d().lastEntryId)); }
+        allow create, update: if own() && stamped() && balanced() && text(d().goalName) && d().description is string
+          && money(d().targetAmount) && d().currentAmount is int && d().currentAmount >= 0
+          && date(d().targetDate) && d().status in ['active','completed']
+          && text(d().category) && d().priority in ['High','Medium','Low'] && d().completedDate is string
+          && d().keys().hasAll(['goalName','description','targetAmount','currentAmount','targetDate','status','category','priority','completedDate','createdAt','updatedAt'])
+          && d().keys().hasOnly(['goalName','description','targetAmount','currentAmount','targetDate','status','category','priority','completedDate','createdAt','updatedAt','lastEntryId']);
+        match /contributions/{cid} {
+          allow read: if own();
+          function paired(change) { return getAfter(goal(id)).data.lastEntryId == cid
+            && getAfter(goal(id)).data.currentAmount - (exists(goal(id)) ? get(goal(id)).data.currentAmount : 0) == change; }
+          allow delete: if own() && (!existsAfter(goal(id)) || paired(-resource.data.amount));
+          allow create, update: if own() && stamped() && d().goalId == id
+            && paired(d().amount - (resource == null ? 0 : resource.data.amount)) && d().amount is int && d().amount != 0
+            && date(d().date) && d().notes is string
+            && fields(['goalId','amount','date','notes','createdAt','updatedAt']);
+        }
+      }
+      match /recurringTransactions/{id} {
+        allow read, delete: if own();
+        allow create, update: if own() && stamped() && kind() && money(d().amount) && text(d().title) && text(d().categoryId)
+          && d().frequency in ['once','daily','weekly','biweekly','monthly','bimonthly','quarterly','halfyearly','annually','custom']
+          && d().intervalDays is int && date(d().startDate) && date(d().nextDueDate) && d().isActive is bool
+          && d().kind in ['recurring','subscription','bill'] && d().remindDays is int
+          && fields(['title','amount','type','categoryId','paymentMethod','notes','kind','remindDays','frequency','intervalDays','startDate','nextDueDate','endDate','isActive','createdAt','updatedAt']);
+      }
+      // payment history: can be created once, never changed or removed
+      match /billOccurrences/{id} {
+        allow read: if own();
+        allow create: if own() && stamped() && kind() && money(d().amount)
+          && id == d().recurringId + '_' + d().dueDate && d().transactionId in ['', 'rec_' + id] && date(d().dueDate) && date(d().paidDate)
+          && fields(['recurringId','title','type','categoryId','paymentMethod','amount','dueDate','paidDate','transactionId','createdAt','updatedAt']);
+      }
+      match /categories/{id} {
+        allow read, delete: if own();
+        allow create, update: if own() && stamped() && kind() && text(d().name) && d().name.size() <= 30
+          && !d().name.matches('.*/.*') && id == d().type + '_' + d().name.lower()
+          && fields(['name','type','createdAt','updatedAt']);
+      }
+    }
+  }
+}
